@@ -1,290 +1,378 @@
-import React, { useState, useRef } from 'react';
-import { Mic, Square, Upload, Volume2, Sparkles, AlertTriangle } from 'lucide-react';
-import { DEMO_SCRIPTS, SUPPORTED_LANGUAGES } from '../data/seedData';
+import React, { useState, useRef, useEffect } from 'react';
+import { Mic, Square, Sparkles, WifiOff, Send } from 'lucide-react';
 import { parseVoiceTranscript } from '../utils/voiceParser';
+import { DEMO_SCENARIOS, SUPPORTED_LANGUAGES } from '../data/seedData';
 
-export function CaptureTab({ buyers, itemsCatalog, isOnline, onParsedDraft, onQueueOfflineAudio }) {
+function isMobileBrowser() {
+  if (typeof navigator === 'undefined') return false;
+  return /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '');
+}
+
+function getSpeechRecognitionConstructor() {
+  if (typeof window === 'undefined') return null;
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+export function CaptureTab({
+  buyers,
+  itemsCatalog,
+  isOnline,
+  onParsedDraft,
+  onQueueOfflineAudio,
+}) {
+  const [selectedLang, setSelectedLang] = useState(SUPPORTED_LANGUAGES[0]);
+  const [isListening, setIsListening] = useState(false);
   const [transcript, setTranscript] = useState('');
-  const [confidence, setConfidence] = useState(0.92);
-  const [language, setLanguage] = useState('Tanglish (ta-IN)');
-  const [isRecording, setIsRecording] = useState(false);
-  const [micLevel, setMicLevel] = useState(0);
   const [statusMsg, setStatusMsg] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
 
+  const recognitionRef = useRef(null);
   const mediaRecorderRef = useRef(null);
   const audioChunksRef = useRef([]);
-  const recognitionRef = useRef(null);
-  const animFrameRef = useRef(null);
-  const audioCtxRef = useRef(null);
+  const finalTranscriptRef = useRef('');
+  const hasSubmittedDraftRef = useRef(false);
 
-  const currentLangObj =
-    SUPPORTED_LANGUAGES.find((l) => l.code === language) || SUPPORTED_LANGUAGES[0];
-
-  const speakText = (text) => {
-    if (!('speechSynthesis' in window) || !text) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    const voices = window.speechSynthesis.getVoices();
-    const prefix = currentLangObj.ttsLang.split('-')[0].toLowerCase();
-    const matchedVoice =
-      voices.find((v) => v.lang.toLowerCase().startsWith(prefix)) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith('en')) ||
-      voices[0];
-    if (matchedVoice) utter.voice = matchedVoice;
-    utter.lang = currentLangObj.ttsLang;
-    utter.rate = 1.0;
-    window.speechSynthesis.speak(utter);
-  };
-
-  const startRecording = async () => {
-    setStatusMsg('');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { noiseSuppression: true, echoCancellation: true, autoGainControl: true },
-      });
-
-      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-      const audioCtx = new AudioContextClass();
-      audioCtxRef.current = audioCtx;
-      const source = audioCtx.createMediaStreamSource(stream);
-      const analyser = audioCtx.createAnalyser();
-      analyser.fftSize = 256;
-      source.connect(analyser);
-      const dataArray = new Uint8Array(analyser.frequencyBinCount);
-
-      const updateLevel = () => {
-        analyser.getByteFrequencyData(dataArray);
-        const avg = dataArray.reduce((a, b) => a + b, 0) / dataArray.length;
-        setMicLevel(Math.min(100, Math.round((avg / 128) * 100)));
-        animFrameRef.current = requestAnimationFrame(updateLevel);
-      };
-      updateLevel();
-
-      audioChunksRef.current = [];
-      const recorder = new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) audioChunksRef.current.push(e.data);
-      };
-      recorder.onstop = async () => {
-        stream.getTracks().forEach((t) => t.stop());
-        if (animFrameRef.current) cancelAnimationFrame(animFrameRef.current);
-        if (audioCtxRef.current) audioCtxRef.current.close().catch(() => {});
-        setMicLevel(0);
-
-        const blob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-        if (!isOnline) {
-          const reader = new FileReader();
-          reader.onloadend = async () => {
-            await onQueueOfflineAudio({
-              audioBase64: reader.result,
-              transcript: transcript || 'Offline voice clip pending sync',
-              confidence: transcript ? confidence : 0.7,
-              language,
-            });
-          };
-          reader.readAsDataURL(blob);
-          setStatusMsg('Saved offline to IndexedDB queue. Will process when online.');
-        }
-      };
-      recorder.start();
-
-      const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (SpeechRecognition) {
-        const recognition = new SpeechRecognition();
-        recognition.continuous = true;
-        recognition.interimResults = true;
-        recognition.lang = currentLangObj.speechLang;
-        recognition.onresult = (event) => {
-          let combined = '';
-          for (let i = 0; i < event.results.length; i++) {
-            combined += event.results[i][0].transcript + ' ';
-          }
-          setTranscript(combined.trim());
-          const lastRes = event.results[event.results.length - 1];
-          if (lastRes && lastRes[0]?.confidence) {
-            setConfidence(Number(lastRes[0].confidence.toFixed(2)));
-          }
-        };
-        recognition.start();
-        recognitionRef.current = recognition;
-      }
-
-      setIsRecording(true);
-    } catch (_) {
-      setStatusMsg('Mic unavailable/denied. Use Demo Mode or type/edit transcript below.');
-    }
-  };
-
-  const stopRecording = () => {
-    setIsRecording(false);
-    if (recognitionRef.current) {
-      try { recognitionRef.current.stop(); } catch (_) {}
-    }
-    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
-    }
-  };
-
-  const handleAudioUpload = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    if (!isOnline) {
-      const reader = new FileReader();
-      reader.onloadend = async () => {
-        await onQueueOfflineAudio({
-          fileName: file.name,
-          audioBase64: reader.result,
-          transcript: `Uploaded clip (${file.name}) queued offline`,
-          confidence: 0.72,
-          language,
-        });
-      };
-      reader.readAsDataURL(file);
-      setStatusMsg(`"${file.name}" saved to offline queue.`);
-      return;
-    }
-    const fallbackText =
-      'Ramesh Traders-ku 40 leather belts 180 rate-la anupinen, 7200 credit podu, Friday remind pannu';
-    setTranscript(fallbackText);
-    setConfidence(0.9);
-    setStatusMsg(`Loaded voice clip "${file.name}" (review transcript below).`);
-    const parsed = parseVoiceTranscript(fallbackText, buyers, 0.9, language, itemsCatalog);
-    onParsedDraft(parsed);
-  };
-
-  const runDemoScript = (script) => {
-    setStatusMsg('');
-    setTranscript(script.transcript);
-    setConfidence(script.confidence);
-    setLanguage(script.language);
+  const commitDraft = (text, confidence = 0.92) => {
+    const cleaned = String(text || '').trim();
+    if (!cleaned || hasSubmittedDraftRef.current) return;
+    hasSubmittedDraftRef.current = true;
+    setErrorMsg('');
     const parsed = parseVoiceTranscript(
-      script.transcript, buyers, script.confidence, script.language, itemsCatalog
+      cleaned,
+      buyers,
+      confidence,
+      selectedLang.label,
+      itemsCatalog
     );
     onParsedDraft(parsed);
   };
 
-  const handleParseAndReview = () => {
-    if (!transcript.trim()) {
-      setStatusMsg('Speak, pick a Demo Mode preset, or enter a transcript first.');
+  const stopAllCapture = () => {
+    setIsListening(false);
+    try {
+      if (recognitionRef.current) {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+        recognitionRef.current.stop();
+        recognitionRef.current = null;
+      }
+    } catch (_) {}
+
+    try {
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+    } catch (_) {}
+  };
+
+  useEffect(() => {
+    return () => {
+      stopAllCapture();
+    };
+  }, []);
+
+  const startOfflineAudioRecording = async () => {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setErrorMsg('Audio recording is not supported on this browser. Type your entry below.');
+      setIsListening(false);
       return;
     }
-    const parsed = parseVoiceTranscript(transcript, buyers, confidence, language, itemsCatalog);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioChunksRef.current = [];
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        await onQueueOfflineAudio({
+          id: `aud-${Date.now()}`,
+          createdAt: new Date().toISOString(),
+          language: selectedLang.label,
+          sizeBytes: blob.size,
+          status: 'queued_offline',
+        });
+        setStatusMsg('Offline mode: voice note saved to IndexedDB queue for sync.');
+      };
+
+      recorder.start();
+      setIsListening(true);
+      setStatusMsg('Recording offline voice note... Tap Stop when done.');
+    } catch (_) {
+      setErrorMsg('Microphone permission denied. Allow mic in Chrome site settings or type below.');
+      setIsListening(false);
+    }
+  };
+
+  const startMobileOrWebSpeech = async () => {
+    const SpeechRecognition = getSpeechRecognitionConstructor();
+    if (!SpeechRecognition) {
+      setErrorMsg(
+        'Voice recognition is unavailable in this browser. Use Chrome or type your entry below.'
+      );
+      return;
+    }
+
+    // Prompt microphone permission explicitly on mobile Chrome first
+    if (navigator.mediaDevices?.getUserMedia) {
+      try {
+        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        micStream.getTracks().forEach((track) => track.stop());
+      } catch (permErr) {
+        setErrorMsg(
+          'Microphone permission blocked. Tap the lock/tune icon in Chrome address bar and allow Microphone.'
+        );
+        return;
+      }
+    }
+
+    stopAllCapture();
+    finalTranscriptRef.current = '';
+    hasSubmittedDraftRef.current = false;
+    setErrorMsg('');
+    setTranscript('');
+
+    const mobile = isMobileBrowser();
+    const recognition = new SpeechRecognition();
+    recognition.lang = selectedLang.code || 'en-IN';
+    // Mobile Chrome is far more reliable with continuous = false
+    recognition.continuous = !mobile;
+    recognition.interimResults = true;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      setIsListening(true);
+      setStatusMsg(`Listening (${selectedLang.label})... Speak buyer, item, qty, rate & due date.`);
+    };
+
+    recognition.onresult = (event) => {
+      let interim = '';
+      let finalText = finalTranscriptRef.current;
+
+      for (let i = event.resultIndex; i < event.results.length; i += 1) {
+        const res = event.results[i];
+        const piece = res[0]?.transcript || '';
+        if (res.isFinal) {
+          finalText = `${finalText} ${piece}`.trim();
+          finalTranscriptRef.current = finalText;
+        } else {
+          interim = `${interim} ${piece}`.trim();
+        }
+      }
+
+      const combined = `${finalText} ${interim}`.trim();
+      setTranscript(combined);
+
+      const lastResult = event.results[event.results.length - 1];
+      if (lastResult?.isFinal && combined) {
+        const conf = lastResult[0]?.confidence || 0.9;
+        setIsListening(false);
+        setStatusMsg('Voice captured — review details in the Confirmation Card below.');
+        commitDraft(combined, conf);
+      }
+    };
+
+    recognition.onerror = (event) => {
+      const code = event?.error || 'unknown';
+      setIsListening(false);
+
+      if (code === 'not-allowed' || code === 'service-not-allowed') {
+        setErrorMsg('Microphone permission denied. Allow mic access in Chrome and try again.');
+      } else if (code === 'no-speech') {
+        setErrorMsg('No speech detected. Speak clearly closer to the mic or type below.');
+      } else if (code === 'network') {
+        setErrorMsg('Speech service network issue on mobile. Type/paste your transcript below.');
+      } else {
+        setErrorMsg(`Voice error (${code}). You can type or paste your entry below.`);
+      }
+    };
+
+    recognition.onend = () => {
+      setIsListening(false);
+      const currentText = (finalTranscriptRef.current || transcript).trim();
+      if (currentText && !hasSubmittedDraftRef.current) {
+        setStatusMsg('Voice finished — opening Confirmation Card.');
+        commitDraft(currentText, 0.88);
+      } else if (!hasSubmittedDraftRef.current) {
+        setStatusMsg('');
+      }
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch (startErr) {
+      setErrorMsg('Could not start microphone. Type your entry below or test a demo preset.');
+      setIsListening(false);
+    }
+  };
+
+  const handleToggleMic = () => {
+    if (isListening) {
+      const textToParse = (finalTranscriptRef.current || transcript).trim();
+      stopAllCapture();
+      if (textToParse && !hasSubmittedDraftRef.current) {
+        commitDraft(textToParse, 0.9);
+      }
+      return;
+    }
+
+    if (!isOnline) {
+      startOfflineAudioRecording();
+      return;
+    }
+
+    startMobileOrWebSpeech();
+  };
+
+  const handleManualParse = (e) => {
+    e.preventDefault();
+    if (!transcript.trim()) {
+      setErrorMsg('Enter or speak a transaction line first.');
+      return;
+    }
+    hasSubmittedDraftRef.current = false;
+    commitDraft(transcript.trim(), 0.95);
+  };
+
+  const handleRunDemoScenario = (scenario) => {
+    stopAllCapture();
+    hasSubmittedDraftRef.current = false;
+    setErrorMsg('');
+    setTranscript(scenario.transcript);
+    setStatusMsg(`Loaded scenario: ${scenario.title}`);
+    const parsed = parseVoiceTranscript(
+      scenario.transcript,
+      buyers,
+      scenario.confidence,
+      scenario.language || selectedLang.label,
+      itemsCatalog
+    );
     onParsedDraft(parsed);
   };
 
   return (
-    <section className="space-y-4">
-      <div className="vv-card rounded-2xl p-4 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
-            <Sparkles className="w-4 h-4 text-amber-500" />
-            Demo Mode Presets
-          </span>
-          <select
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            className="text-xs font-medium border border-slate-300 rounded-lg px-2.5 py-1.5 bg-slate-50 text-slate-800"
-          >
-            {SUPPORTED_LANGUAGES.map((lang) => (
-              <option key={lang.code} value={lang.code}>{lang.label}</option>
-            ))}
-          </select>
+    <section className="vv-card rounded-2xl p-4 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-base font-bold text-slate-900">Voice &amp; Quick Ledger Capture</h2>
+          <p className="text-xs text-slate-500">
+            Speak or type buyer, item, qty, rate &amp; due date—review before saving.
+          </p>
         </div>
-
-        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-          {DEMO_SCRIPTS.map((script) => (
-            <button
-              key={script.id}
-              type="button"
-              onClick={() => runDemoScript(script)}
-              className="text-left text-xs p-2.5 rounded-xl border border-slate-200 bg-slate-50/80 hover:bg-amber-50 hover:border-amber-300 transition"
-            >
-              <div className="font-bold text-slate-800 truncate">{script.label}</div>
-              <div className="text-[11px] text-slate-500">{script.badge}</div>
-            </button>
+        <select
+          aria-label="Voice language"
+          value={selectedLang.code}
+          onChange={(e) => {
+            const found = SUPPORTED_LANGUAGES.find((l) => l.code === e.target.value);
+            if (found) setSelectedLang(found);
+          }}
+          className="rounded-xl border border-slate-300 px-3 py-1.5 text-xs font-semibold bg-white text-slate-800"
+        >
+          {SUPPORTED_LANGUAGES.map((lang) => (
+            <option key={lang.code} value={lang.code}>
+              {lang.label}
+            </option>
           ))}
-        </div>
+        </select>
       </div>
 
-      <div className="vv-card rounded-2xl p-4 space-y-4">
-        <div className="flex flex-col items-center justify-center py-2 space-y-3">
-          {!isRecording ? (
-            <button
-              type="button"
-              onClick={startRecording}
-              className="vv-btn-primary w-full max-w-xs py-4 px-6 rounded-2xl text-white font-semibold flex items-center justify-center gap-2.5"
-            >
-              <Mic className="w-5 h-5 text-amber-400" />
-              Tap to Speak Entry
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={stopRecording}
-              className="w-full max-w-xs py-4 px-6 rounded-2xl bg-red-600 hover:bg-red-700 text-white font-semibold flex items-center justify-center gap-2.5 transition"
-            >
-              <Square className="w-5 h-5 fill-current" />
-              Stop Recording ({micLevel}%)
-            </button>
-          )}
+      {/* Big Touch-Friendly Mic Button for Mobile Chrome */}
+      <button
+        type="button"
+        onClick={handleToggleMic}
+        className={`w-full py-4 px-5 rounded-2xl font-bold text-sm flex items-center justify-center gap-2.5 shadow-sm transition ${
+          isListening
+            ? 'bg-rose-600 hover:bg-rose-700 text-white animate-pulse'
+            : !isOnline
+            ? 'bg-amber-600 hover:bg-amber-700 text-white'
+            : 'vv-btn-primary text-white'
+        }`}
+      >
+        {isListening ? (
+          <>
+            <Square className="w-4 h-4 fill-current" />
+            Stop &amp; Parse Voice
+          </>
+        ) : !isOnline ? (
+          <>
+            <WifiOff className="w-4 h-4" />
+            Record Offline Voice Note
+          </>
+        ) : (
+          <>
+            <Mic className="w-5 h-5 text-amber-400" />
+            Tap to Speak Entry ({selectedLang.label})
+          </>
+        )}
+      </button>
 
-          <div className="w-full max-w-xs bg-slate-200 h-2 rounded-full overflow-hidden">
-            <div
-              className="bg-emerald-500 h-full transition-all duration-75"
-              style={{ width: `${micLevel}%` }}
-            />
-          </div>
-
-          <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-600 hover:text-slate-900 cursor-pointer">
-            <Upload className="w-4 h-4" />
-            <span>Upload / Attach WhatsApp Voice Clip</span>
-            <input type="file" accept="audio/*" onChange={handleAudioUpload} className="hidden" />
-          </label>
+      {statusMsg && (
+        <div className="text-xs bg-slate-100 text-slate-700 px-3 py-2 rounded-xl">
+          {statusMsg}
         </div>
+      )}
 
-        <div className="space-y-1.5">
-          <div className="flex items-center justify-between text-xs text-slate-500">
-            <label htmlFor="vv-transcript" className="font-semibold text-slate-700">
-              Transcript (Editable Fallback)
-            </label>
-            <span>Confidence: {Math.round(confidence * 100)}%</span>
-          </div>
-          <textarea
-            id="vv-transcript"
-            rows={3}
+      {errorMsg && (
+        <div className="text-xs bg-red-50 border border-red-200 text-red-800 px-3 py-2 rounded-xl">
+          {errorMsg}
+        </div>
+      )}
+
+      {/* Transcript / Fallback Input */}
+      <form onSubmit={handleManualParse} className="space-y-2">
+        <label htmlFor="vv-transcript-input" className="block text-xs font-semibold text-slate-700">
+          Transcript / Quick Entry Line
+        </label>
+        <div className="flex gap-2">
+          <input
+            id="vv-transcript-input"
+            type="text"
             value={transcript}
             onChange={(e) => setTranscript(e.target.value)}
-            placeholder='Try any buyer name—e.g. "Senthil Leather Mart-ku 30 wallets 320 rate-la anupinen, 9600 credit podu, Friday remind pannu"'
-            className="w-full rounded-xl border border-slate-300 p-3 text-sm text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-amber-400"
+            placeholder='e.g. "Ramesh Traders-ku 20 belts 360 credit due in 15 days"'
+            className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white"
           />
-        </div>
-
-        <div className="flex items-center gap-2">
           <button
-            type="button"
-            onClick={handleParseAndReview}
-            className="vv-btn-amber flex-1 py-2.5 px-4 rounded-xl text-slate-950 font-bold text-sm"
+            type="submit"
+            className="vv-btn-amber px-4 py-2 rounded-xl text-slate-950 font-bold text-xs flex items-center gap-1.5 shrink-0"
           >
-            Parse &amp; Open Confirmation Card
-          </button>
-          <button
-            type="button"
-            onClick={() => speakText(transcript)}
-            title="Read transcript aloud"
-            className="py-2.5 px-3 rounded-xl border border-slate-300 hover:bg-slate-100 text-slate-700"
-          >
-            <Volume2 className="w-5 h-5" />
+            <Send className="w-3.5 h-3.5" />
+            Parse
           </button>
         </div>
+      </form>
 
-        {statusMsg && (
-          <div className="flex items-center gap-2 text-xs bg-amber-50 border border-amber-200 text-amber-900 rounded-xl px-3 py-2">
-            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
-            <span>{statusMsg}</span>
+      {/* Demo Presets */}
+      {Array.isArray(DEMO_SCENARIOS) && DEMO_SCENARIOS.length > 0 && (
+        <div className="space-y-2 pt-1 border-t border-slate-100">
+          <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+            <span>Quick Test Scenarios</span>
           </div>
-        )}
-      </div>
+          <div className="flex flex-wrap gap-2">
+            {DEMO_SCENARIOS.map((sc) => (
+              <button
+                key={sc.id || sc.title}
+                type="button"
+                onClick={() => handleRunDemoScenario(sc)}
+                className="vv-chip text-xs px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-amber-100 text-slate-800 font-medium border border-slate-200"
+              >
+                {sc.title}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
     </section>
   );
 }
